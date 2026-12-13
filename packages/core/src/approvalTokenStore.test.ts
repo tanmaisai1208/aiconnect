@@ -59,3 +59,16 @@ test('dispose empties the store for a shutdown or a test teardown', async () => 
   assert.equal(await store.consume('one', Date.now() + 60_000), true);
   store.dispose();
 });
+
+test('an injected clock, and not the wall clock, drives the cleanup timers', async () => {
+  let clock = 1000;
+  const store = new MemoryApprovalTokenStore({ now: () => clock });
+  assert.equal(await store.consume('one', clock + 50), true);
+  // The token is already in the past for Date.now, but still in the future for the store's clock.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(store.size, 1);
+  clock += 51;
+  store.prune();
+  assert.equal(store.size, 0);
+  store.dispose();
+});

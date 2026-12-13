@@ -13,11 +13,21 @@ export interface ApprovalTokenStore {
 // setTimeout takes at most 2^31-1 milliseconds. An expiry further away is scheduled again when this one ends.
 const MAX_DELAY = 2_147_483_647;
 
+export interface MemoryApprovalTokenStoreOptions {
+  /** The clock, overridable in tests so the store ages tokens by the same time the verifier does. */
+  now?: () => number;
+}
+
 // A store for tests and a single server process. The map is set before the returned promise is read, so two
 // concurrent calls for one id get one true and one false, and no other state is needed to make that atomic.
 export class MemoryApprovalTokenStore implements ApprovalTokenStore {
   private readonly used = new Map<string, number>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly now: () => number;
+
+  constructor(options: MemoryApprovalTokenStoreOptions = {}) {
+    this.now = options.now ?? Date.now;
+  }
 
   consume(id: string, expiresAt: number): Promise<boolean> {
     if (this.used.has(id)) {
@@ -35,7 +45,7 @@ export class MemoryApprovalTokenStore implements ApprovalTokenStore {
 
   /** Drops ids whose tokens can no longer be used, whether or not their timer has fired. */
   prune(): void {
-    const now = Date.now();
+    const now = this.now();
     for (const [id, expiresAt] of this.used) {
       if (expiresAt <= now) {
         this.used.delete(id);
@@ -62,14 +72,14 @@ export class MemoryApprovalTokenStore implements ApprovalTokenStore {
     if (previous !== undefined) {
       clearTimeout(previous);
     }
-    const delay = Math.min(Math.max(expiresAt - Date.now(), 0), MAX_DELAY);
+    const delay = Math.min(Math.max(expiresAt - this.now(), 0), MAX_DELAY);
     const timer = setTimeout(() => {
       this.timers.delete(id);
       const until = this.used.get(id);
       if (until === undefined) {
         return;
       }
-      if (until <= Date.now()) {
+      if (until <= this.now()) {
         this.used.delete(id);
         return;
       }

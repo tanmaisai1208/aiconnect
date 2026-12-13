@@ -1,14 +1,15 @@
 // One time approval tokens for a write a visitor confirmed with a second factor or a second person. A site's
 // server signs a token only after that check, and the tool's endpoint verifies it before the write. The token
 // binds the tool's name, a canonical hash of its arguments, the visitor's identity and an expiry, so one for one
-// call cannot approve another. Verification compares the signature in constant time and spends the token in the
-// store, so a second call with it is refused. This entry runs on Node with no dependency outside Node's `crypto`.
+// call cannot approve another. Its random id also tells apart two identical calls approved in the same millisecond.
+// Verification compares the signature in constant time and spends the token in the store, so a second call with it
+// is refused. This entry runs on Node with no dependency outside Node's `crypto`.
 
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { ApprovalTokenStore } from './approvalTokenStore.ts';
 
 export { MemoryApprovalTokenStore } from './approvalTokenStore.ts';
-export type { ApprovalTokenStore } from './approvalTokenStore.ts';
+export type { ApprovalTokenStore, MemoryApprovalTokenStoreOptions } from './approvalTokenStore.ts';
 
 /** A key only the site's server holds; a string is signed as its UTF-8 bytes. */
 export type ApprovalTokenKey = string | Uint8Array;
@@ -62,9 +63,12 @@ const TOKEN_PREFIX = 'v1';
 const MAX_ARGUMENT_DEPTH = 64;
 const MAX_DATA_CHARS = 8192;
 const SIGNATURE_BYTES = 32;
+const JTI_BYTES = 16;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
-const PAYLOAD_KEYS = 'args,exp,tool,v,visitor';
+const PAYLOAD_KEYS = 'args,exp,jti,tool,v,visitor';
 const HASH = /^[0-9a-f]{64}$/;
+// Sixteen bytes are twenty two base64url characters without padding.
+const JTI = /^[A-Za-z0-9_-]{22}$/;
 
 interface Payload {
   v: 1;
@@ -72,6 +76,7 @@ interface Payload {
   args: string;
   visitor: string;
   exp: number;
+  jti: string;
 }
 
 function refusal(reason: ApprovalRefusal): ApprovalTokenError {
@@ -107,7 +112,11 @@ function canonical(value: unknown, seen: WeakSet<object>, depth: number): string
   }
   seen.add(value);
   if (Array.isArray(value)) {
-    const items = value.map((item) => canonical(item, seen, depth + 1));
+    // Index the array rather than mapping it: a hole reads as undefined and is refused like a written undefined.
+    const items: string[] = [];
+    for (let i = 0; i < value.length; i += 1) {
+      items.push(canonical(value[i], seen, depth + 1));
+    }
     seen.delete(value);
     return `[${items.join(',')}]`;
   }
@@ -145,7 +154,8 @@ function requireClaims(claims: ApprovalClaims): void {
 
 /**
  * The token the site's server gives the page after a factor or a second person approved the call. The signature
- * covers the payload text as it travels, so the verifier need not trust a re-encoding of the JSON it reads.
+ * covers the version and the payload text as they travel, so the verifier need not trust a re-encoding of the JSON
+ * it reads. Each token has its own random id, so approving the same call twice still gives two spendable tokens.
  */
 export function issueApprovalToken(claims: ApprovalClaims, key: ApprovalTokenKey): string {
   requireKey(key);
@@ -156,9 +166,10 @@ export function issueApprovalToken(claims: ApprovalClaims, key: ApprovalTokenKey
     args: hashArguments(claims.arguments),
     visitor: claims.visitorId,
     exp: claims.expiresAt,
+    jti: randomBytes(JTI_BYTES).toString('base64url'),
   };
   const data = Buffer.from(canonical(payload, new WeakSet(), 0), 'utf8').toString('base64url');
-  const signature = createHmac('sha256', key).update(data).digest('base64url');
+  const signature = createHmac('sha256', key).update(`${TOKEN_PREFIX}.${data}`).digest('base64url');
   return `${TOKEN_PREFIX}.${data}.${signature}`;
 }
 
@@ -189,10 +200,11 @@ function payloadOf(bytes: Buffer): Payload {
     || typeof fields.tool !== 'string' || fields.tool.length === 0
     || typeof fields.args !== 'string' || !HASH.test(fields.args)
     || typeof fields.visitor !== 'string' || fields.visitor.length === 0
-    || typeof fields.exp !== 'number' || !Number.isSafeInteger(fields.exp) || fields.exp <= 0) {
+    || typeof fields.exp !== 'number' || !Number.isSafeInteger(fields.exp) || fields.exp <= 0
+    || typeof fields.jti !== 'string' || !JTI.test(fields.jti)) {
     throw refusal('malformed');
   }
-  return { v: 1, tool: fields.tool, args: fields.args, visitor: fields.visitor, exp: fields.exp };
+  return { v: 1, tool: fields.tool, args: fields.args, visitor: fields.visitor, exp: fields.exp, jti: fields.jti };
 }
 
 /**
@@ -207,16 +219,18 @@ export async function verifyApprovalToken(
   if (parts.length !== 3 || parts[0] !== TOKEN_PREFIX) {
     throw refusal('malformed');
   }
-  const data = parts[1];
+  // Both segments are checked as base64url of a bounded length before the key is used on either of them: an
+  // oversized or wrongly spelled token is malformed, however its signature would have turned out.
+  const dataBytes = decode(parts[1]);
   const given = decode(parts[2]);
   if (given.length !== SIGNATURE_BYTES) {
     throw refusal('signature');
   }
-  const expected = createHmac('sha256', options.key).update(data).digest();
+  const expected = createHmac('sha256', options.key).update(`${TOKEN_PREFIX}.${parts[1]}`).digest();
   if (!timingSafeEqual(given, expected)) {
     throw refusal('signature');
   }
-  const payload = payloadOf(decode(data));
+  const payload = payloadOf(dataBytes);
   const now = options.now?.() ?? Date.now();
   if (payload.exp <= now) {
     throw refusal('expired');
@@ -236,8 +250,7 @@ export async function verifyApprovalToken(
   if (payload.args !== args) {
     throw refusal('arguments');
   }
-  const id = createHash('sha256').update(given).digest('hex');
-  if (!await options.store.consume(id, payload.exp)) {
+  if (!await options.store.consume(payload.jti, payload.exp)) {
     throw refusal('replayed');
   }
   return { toolName: payload.tool, argumentsHash: payload.args, visitorId: payload.visitor, expiresAt: payload.exp };
